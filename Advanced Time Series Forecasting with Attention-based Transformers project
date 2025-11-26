@@ -1,0 +1,644 @@
+"""
+Advanced Time Series Forecasting with Attention-based Transformers
+------------------------------------------------------------------
+Single-file implementation:
+
+1. Synthetic multivariate time-series generator (10 features, 10,000 samples).
+2. Custom implementation of:
+   - Positional Encoding
+   - Scaled Dot-Product Attention
+   - Multi-Head Self Attention
+   - Transformer Encoder layer
+3. Transformer forecasting model (multivariate next-step prediction).
+4. LSTM baseline model.
+5. SARIMA baseline model (univariate on feature 0).
+6. Hyperparameter sweep over:
+   - Number of attention heads
+   - Sequence length
+   Reporting RMSE, MAE and training time.
+
+You need these libraries installed:
+    pip install numpy pandas torch scikit-learn statsmodels
+"""
+
+import math
+import time
+import random
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+
+
+# -------------------------------------------------------------
+# Utility: Seeding for reproducibility
+# -------------------------------------------------------------
+def set_seed(seed: int = 42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+# -------------------------------------------------------------
+# 1. Synthetic multivariate time series generator
+# -------------------------------------------------------------
+def generate_synthetic_multivariate_ts(
+    n_samples: int = 10000,
+    n_features: int = 10,
+    noise_std: float = 0.3,
+    seed: int = 42,
+) -> np.ndarray:
+    """
+    Generate a multivariate series with:
+      - global + feature-specific trend
+      - multiple seasonalities
+      - Gaussian noise
+    Shape: (n_samples, n_features)
+    """
+    np.random.seed(seed)
+    t = np.arange(n_samples).astype(float)
+
+    data = []
+    for i in range(n_features):
+        # Linear trend (different slope for each feature)
+        trend = 0.005 * (i + 1) * t
+
+        # Daily-like seasonality (period ~ 24)
+        seasonal_daily = np.sin(2 * np.pi * t / (24 + 2 * i))
+
+        # Weekly-like seasonality (period ~ 168)
+        seasonal_weekly = 0.5 * np.sin(2 * np.pi * t / (168 + 5 * i))
+
+        # Random noise
+        noise = noise_std * np.random.randn(n_samples)
+
+        series = trend + seasonal_daily + seasonal_weekly + noise
+        data.append(series)
+
+    data = np.stack(data, axis=1)  # (n_samples, n_features)
+    return data
+
+
+# -------------------------------------------------------------
+# 2. Supervised windowed dataset (for sequence-to-one forecasting)
+# -------------------------------------------------------------
+def create_supervised(
+    data: np.ndarray,
+    seq_len: int = 48,
+    horizon: int = 1,
+):
+    """
+    Convert time series into supervised samples.
+
+    X: past seq_len steps, shape (num_samples, seq_len, n_features)
+    y: next step (or step at horizon), shape (num_samples, n_features)
+    """
+    n_samples, n_features = data.shape
+    X, y = [], []
+
+    for i in range(n_samples - seq_len - horizon + 1):
+        X.append(data[i : i + seq_len, :])
+        y.append(data[i + seq_len + horizon - 1, :])
+
+    X = np.array(X, dtype=np.float32)
+    y = np.array(y, dtype=np.float32)
+    return X, y
+
+
+class TimeSeriesDataset(Dataset):
+    def __init__(self, X: np.ndarray, y: np.ndarray):
+        self.X = torch.from_numpy(X).float()
+        self.y = torch.from_numpy(y).float()
+
+    def __len__(self):
+        return self.X.shape[0]
+
+    def __getitem__(self, idx):
+        return self.X[idx], self.y[idx]
+
+
+# -------------------------------------------------------------
+# 3. Core Attention Components (from scratch)
+# -------------------------------------------------------------
+class PositionalEncoding(nn.Module):
+    """
+    Standard sinusoidal positional encoding as in the original Transformer paper.
+    """
+
+    def __init__(self, d_model: int, max_len: int = 5000):
+        super().__init__()
+        pe = torch.zeros(max_len, d_model)
+        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
+        div_term = torch.exp(
+            torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model)
+        )
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
+        pe = pe.unsqueeze(0)  # (1, max_len, d_model)
+        self.register_buffer("pe", pe)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        x: (batch_size, seq_len, d_model)
+        """
+        seq_len = x.size(1)
+        x = x + self.pe[:, :seq_len, :]
+        return x
+
+
+class ScaledDotProductAttention(nn.Module):
+    """
+    Implements the scaled dot-product attention:
+    Attention(Q, K, V) = softmax(QK^T / sqrt(d_k)) V
+    """
+
+    def __init__(self, dropout: float = 0.1):
+        super().__init__()
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        Q: torch.Tensor,
+        K: torch.Tensor,
+        V: torch.Tensor,
+        mask: torch.Tensor = None,
+    ):
+        d_k = Q.size(-1)
+        scores = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(d_k)
+
+        if mask is not None:
+            scores = scores.masked_fill(mask == 0, -1e9)
+
+        attn_weights = torch.softmax(scores, dim=-1)
+        attn_weights = self.dropout(attn_weights)
+        output = torch.matmul(attn_weights, V)
+        return output, attn_weights
+
+
+class MultiHeadSelfAttention(nn.Module):
+    """
+    Custom multi-head self-attention:
+      - Linear projections for Q, K, V
+      - Split into heads
+      - Apply scaled dot-product attention
+      - Concatenate heads
+      - Final linear projection
+    """
+
+    def __init__(self, d_model: int, num_heads: int, dropout: float = 0.1):
+        super().__init__()
+        assert (
+            d_model % num_heads == 0
+        ), "d_model must be divisible by num_heads"
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.d_k = d_model // num_heads
+
+        self.q_linear = nn.Linear(d_model, d_model)
+        self.k_linear = nn.Linear(d_model, d_model)
+        self.v_linear = nn.Linear(d_model, d_model)
+        self.attention = ScaledDotProductAttention(dropout=dropout)
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor = None):
+        """
+        x: (batch_size, seq_len, d_model)
+        """
+        batch_size, seq_len, _ = x.size()
+
+        # Project and reshape to (batch, heads, seq_len, d_k)
+        Q = (
+            self.q_linear(x)
+            .view(batch_size, seq_len, self.num_heads, self.d_k)
+            .transpose(1, 2)
+        )
+        K = (
+            self.k_linear(x)
+            .view(batch_size, seq_len, self.num_heads, self.d_k)
+            .transpose(1, 2)
+        )
+        V = (
+            self.v_linear(x)
+            .view(batch_size, seq_len, self.num_heads, self.d_k)
+            .transpose(1, 2)
+        )
+
+        # Apply attention on all heads
+        attn_output, attn_weights = self.attention(Q, K, V, mask=mask)
+        # Concatenate heads
+        attn_output = (
+            attn_output.transpose(1, 2)
+            .contiguous()
+            .view(batch_size, seq_len, self.d_model)
+        )
+        output = self.out_proj(attn_output)
+        output = self.dropout(output)
+        return output, attn_weights
+
+
+class TransformerEncoderLayer(nn.Module):
+    """
+    Single encoder layer with:
+      - Multi-head self attention + residual + layer norm
+      - Position-wise feed-forward network + residual + layer norm
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        dim_feedforward: int = 256,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.self_attn = MultiHeadSelfAttention(
+            d_model=d_model, num_heads=num_heads, dropout=dropout
+        )
+        self.linear1 = nn.Linear(d_model, dim_feedforward)
+        self.linear2 = nn.Linear(dim_feedforward, d_model)
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, src: torch.Tensor):
+        # Self attention sub-layer
+        attn_output, _ = self.self_attn(src)
+        src = self.norm1(src + self.dropout(attn_output))
+
+        # Feed-forward sub-layer
+        ff = self.linear2(torch.relu(self.linear1(src)))
+        src = self.norm2(src + self.dropout(ff))
+        return src
+
+
+# -------------------------------------------------------------
+# 4. Forecasting Models
+# -------------------------------------------------------------
+class TransformerForecaster(nn.Module):
+    """
+    Transformer-based forecasting model:
+      - Input projection (features -> d_model)
+      - Positional encoding
+      - Stack of encoder layers
+      - Use last time-step representation for multivariate prediction
+    """
+
+    def __init__(
+        self,
+        n_features: int,
+        d_model: int = 64,
+        num_heads: int = 4,
+        num_layers: int = 2,
+        dim_feedforward: int = 128,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.input_proj = nn.Linear(n_features, d_model)
+        self.pos_encoder = PositionalEncoding(d_model=d_model)
+        self.layers = nn.ModuleList(
+            [
+                TransformerEncoderLayer(
+                    d_model=d_model,
+                    num_heads=num_heads,
+                    dim_feedforward=dim_feedforward,
+                    dropout=dropout,
+                )
+                for _ in range(num_layers)
+            ]
+        )
+        self.fc_out = nn.Linear(d_model, n_features)
+
+    def forward(self, x: torch.Tensor):
+        """
+        x: (batch, seq_len, n_features)
+        """
+        x = self.input_proj(x)
+        x = self.pos_encoder(x)
+        for layer in self.layers:
+            x = layer(x)
+        # Take representation of last time step
+        last = x[:, -1, :]  # (batch, d_model)
+        out = self.fc_out(last)  # (batch, n_features)
+        return out
+
+
+class LSTMForecaster(nn.Module):
+    """
+    Baseline LSTM forecaster (many-to-one, multivariate).
+    """
+
+    def __init__(
+        self,
+        n_features: int,
+        hidden_size: int = 64,
+        num_layers: int = 1,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        self.lstm = nn.LSTM(
+            input_size=n_features,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            batch_first=True,
+            dropout=dropout if num_layers > 1 else 0.0,
+        )
+        self.fc_out = nn.Linear(hidden_size, n_features)
+
+    def forward(self, x: torch.Tensor):
+        """
+        x: (batch, seq_len, n_features)
+        """
+        out, _ = self.lstm(x)
+        last = out[:, -1, :]  # (batch, hidden_size)
+        out = self.fc_out(last)
+        return out
+
+
+# -------------------------------------------------------------
+# 5. Training & Evaluation Helpers
+# -------------------------------------------------------------
+def predict_model(model, data_loader, device):
+    model.eval()
+    preds_list, targets_list = [], []
+
+    with torch.no_grad():
+        for xb, yb in data_loader:
+            xb = xb.to(device)
+            yb = yb.to(device)
+            preds = model(xb)
+            preds_list.append(preds.cpu().numpy())
+            targets_list.append(yb.cpu().numpy())
+
+    preds = np.concatenate(preds_list, axis=0)
+    targets = np.concatenate(targets_list, axis=0)
+    return preds, targets
+
+
+def evaluate_model(model, data_loader, device):
+    preds, targets = predict_model(model, data_loader, device)
+    rmse = float(np.sqrt(mean_squared_error(targets, preds)))
+    mae = float(mean_absolute_error(targets, preds))
+    return rmse, mae
+
+
+def train_model(
+    model,
+    train_loader,
+    val_loader,
+    num_epochs: int = 10,
+    lr: float = 1e-3,
+    device=None,
+):
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    model.to(device)
+    criterion = nn.MSELoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+
+    for epoch in range(1, num_epochs + 1):
+        model.train()
+        running_loss = 0.0
+
+        for xb, yb in train_loader:
+            xb = xb.to(device)
+            yb = yb.to(device)
+
+            optimizer.zero_grad()
+            preds = model(xb)
+            loss = criterion(preds, yb)
+            loss.backward()
+            optimizer.step()
+
+            running_loss += loss.item() * xb.size(0)
+
+        train_loss = running_loss / len(train_loader.dataset)
+        val_rmse, val_mae = evaluate_model(model, val_loader, device)
+
+        print(
+            f"  Epoch {epoch:03d} | Train MSE: {train_loss:.4f} "
+            f"| Val RMSE: {val_rmse:.4f} | Val MAE: {val_mae:.4f}"
+        )
+
+    return model
+
+
+# -------------------------------------------------------------
+# 6. SARIMA Baseline (classical statistical model)
+# -------------------------------------------------------------
+def evaluate_sarima_baseline(
+    train_series: np.ndarray,
+    test_series: np.ndarray,
+    order=(1, 1, 1),
+    seasonal_order=(1, 1, 1, 24),
+):
+    """
+    Univariate SARIMA baseline on feature 0.
+    """
+    model = SARIMAX(
+        train_series,
+        order=order,
+        seasonal_order=seasonal_order,
+        enforce_stationarity=False,
+        enforce_invertibility=False,
+    )
+    res = model.fit(disp=False)
+    preds = res.forecast(steps=len(test_series))
+
+    rmse = float(np.sqrt(mean_squared_error(test_series, preds)))
+    mae = float(mean_absolute_error(test_series, preds))
+    return rmse, mae
+
+
+# -------------------------------------------------------------
+# 7. Single Experiment: given seq_len & num_heads
+# -------------------------------------------------------------
+def run_experiment(
+    seq_len: int = 48,
+    num_heads: int = 4,
+    num_epochs: int = 5,
+    batch_size: int = 64,
+):
+    """
+    Runs one full experiment:
+      - Generate data
+      - Create train/val/test splits
+      - Train Transformer and LSTM
+      - Evaluate SARIMA baseline
+      - Return metrics + training times
+    """
+    print("=" * 80)
+    print(f"Experiment: sequence length = {seq_len}, attention heads = {num_heads}")
+
+    # Generate synthetic data
+    data = generate_synthetic_multivariate_ts(
+        n_samples=10000, n_features=10, noise_std=0.3, seed=42
+    )
+    n_features = data.shape[1]
+
+    # Supervised windows
+    X, y = create_supervised(data, seq_len=seq_len, horizon=1)
+    n_samples = X.shape[0]
+
+    # Time-ordered split: 70% train, 15% val, 15% test
+    train_size = int(0.7 * n_samples)
+    val_size = int(0.15 * n_samples)
+
+    X_train, y_train = X[:train_size], y[:train_size]
+    X_val, y_val = (
+        X[train_size : train_size + val_size],
+        y[train_size : train_size + val_size],
+    )
+    X_test, y_test = X[train_size + val_size :], y[train_size + val_size :]
+
+    train_ds = TimeSeriesDataset(X_train, y_train)
+    val_ds = TimeSeriesDataset(X_val, y_val)
+    test_ds = TimeSeriesDataset(X_test, y_test)
+
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
+    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # ------------------------- Transformer -------------------------
+    transformer = TransformerForecaster(
+        n_features=n_features,
+        d_model=64,
+        num_heads=num_heads,
+        num_layers=2,
+        dim_feedforward=128,
+        dropout=0.1,
+    )
+    start_time = time.time()
+    transformer = train_model(
+        transformer,
+        train_loader,
+        val_loader,
+        num_epochs=num_epochs,
+        lr=1e-3,
+        device=device,
+    )
+    transformer_train_time = time.time() - start_time
+    transformer_rmse, transformer_mae = evaluate_model(
+        transformer, test_loader, device
+    )
+
+    print(
+        f"[Transformer] Test RMSE: {transformer_rmse:.4f} | "
+        f"Test MAE: {transformer_mae:.4f} | "
+        f"Train time: {transformer_train_time:.1f} s"
+    )
+
+    # --------------------------- LSTM ------------------------------
+    lstm = LSTMForecaster(
+        n_features=n_features,
+        hidden_size=64,
+        num_layers=1,
+        dropout=0.0,
+    )
+    start_time = time.time()
+    lstm = train_model(
+        lstm,
+        train_loader,
+        val_loader,
+        num_epochs=num_epochs,
+        lr=1e-3,
+        device=device,
+    )
+    lstm_train_time = time.time() - start_time
+    lstm_rmse, lstm_mae = evaluate_model(lstm, test_loader, device)
+
+    print(
+        f"[LSTM]       Test RMSE: {lstm_rmse:.4f} | "
+        f"Test MAE: {lstm_mae:.4f} | "
+        f"Train time: {lstm_train_time:.1f} s"
+    )
+
+    # -------------------------- SARIMA -----------------------------
+    # Map the windowed split back to original series indices roughly:
+    # Use all timesteps before the test windows as training, and
+    # predict last part as test.
+    original_train_end = train_size + seq_len - 1
+    original_val_end = train_size + val_size + seq_len - 1
+
+    series_train = data[:original_train_end, 0]  # feature 0
+    series_test = data[original_val_end:, 0]  # feature 0
+
+    sarima_rmse, sarima_mae = evaluate_sarima_baseline(
+        series_train, series_test, order=(1, 1, 1), seasonal_order=(1, 1, 1, 24)
+    )
+    print(
+        f"[SARIMA]     Test RMSE: {sarima_rmse:.4f} | "
+        f"Test MAE: {sarima_mae:.4f} (univariate on feature 0)"
+    )
+
+    results = {
+        "seq_len": seq_len,
+        "num_heads": num_heads,
+        "transformer_rmse": transformer_rmse,
+        "transformer_mae": transformer_mae,
+        "transformer_train_time": transformer_train_time,
+        "lstm_rmse": lstm_rmse,
+        "lstm_mae": lstm_mae,
+        "lstm_train_time": lstm_train_time,
+        "sarima_rmse": sarima_rmse,
+        "sarima_mae": sarima_mae,
+    }
+    return results
+
+
+# -------------------------------------------------------------
+# 8. Hyperparameter Sweep
+# -------------------------------------------------------------
+def hyperparameter_sweep():
+    """
+    Sweeps across different numbers of attention heads and sequence lengths.
+    Logs metrics and training times for each configuration.
+    """
+    configs = [
+        (24, 2),
+        (24, 4),
+        (48, 2),
+        (48, 4),
+    ]
+
+    all_results = []
+    for seq_len, num_heads in configs:
+        res = run_experiment(
+            seq_len=seq_len,
+            num_heads=num_heads,
+            num_epochs=5,  # can increase for better accuracy
+            batch_size=64,
+        )
+        all_results.append(res)
+
+    print("\n" + "#" * 80)
+    print("Hyperparameter Sweep Summary (Transformer only)")
+    print("#" * 80)
+    header = (
+        "seq_len | heads | RMSE      | MAE       | Train time (s)"
+    )
+    print(header)
+    print("-" * len(header))
+    for r in all_results:
+        print(
+            f"{r['seq_len']:7d} | "
+            f"{r['num_heads']:5d} | "
+            f"{r['transformer_rmse']:.6f} | "
+            f"{r['transformer_mae']:.6f} | "
+            f"{r['transformer_train_time']:.2f}"
+        )
+
+
+# -------------------------------------------------------------
+# Main
+# -------------------------------------------------------------
+if __name__ == "__main__":
+    set_seed(42)
+    hyperparameter_sweep()
